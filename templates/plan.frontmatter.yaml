@@ -1,0 +1,7 @@
+slug: __SLUG__
+lane: __LANE__
+branch: plan/__SLUG__
+worktree: __WORKTREE__
+status: active
+started: __DATE__
+locks: []

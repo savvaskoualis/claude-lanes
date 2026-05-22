@@ -1,0 +1,26 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "\"$CLAUDE_PLUGIN_ROOT/hooks/session-restore.sh\"", "timeout": 10 },
+          { "type": "command", "command": "\"$CLAUDE_PLUGIN_ROOT/hooks/lane-doctor.sh\"", "timeout": 10 },
+          { "type": "command", "command": "\"$CLAUDE_PLUGIN_ROOT/hooks/board-summary.sh\"", "timeout": 10 }
+        ]
+      }
+    ],
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "\"$CLAUDE_PLUGIN_ROOT/hooks/autosave-checkpoint.sh\" stop", "timeout": 10, "async": true } ] }
+    ],
+    "PreCompact": [
+      { "hooks": [ { "type": "command", "command": "\"$CLAUDE_PLUGIN_ROOT/hooks/autosave-checkpoint.sh\" precompact", "timeout": 15 } ] }
+    ],
+    "SessionEnd": [
+      { "hooks": [ { "type": "command", "command": "\"$CLAUDE_PLUGIN_ROOT/hooks/autosave-checkpoint.sh\" sessionend", "timeout": 15 } ] }
+    ]
+  },
+  "enabledPlugins": {
+    "claude-lanes": true
+  },
+  "skillOverrides": {}
+}
