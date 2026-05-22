@@ -1,0 +1,21 @@
+project: platform
+project_path: /tmp/lanes-fixture-platform
+main_branch: main
+worktree_naming: "{project}.{slug}"
+plans_dir: docs/superpowers/plans
+specs_dir: docs/superpowers/specs
+decisions_dir: docs/decisions
+deferred_dir: docs/deferred
+plan_filename_pattern: "{date}-{slug}.md"
+adr_filename_pattern: "{number}-{slug}.md"
+lanes:
+  - frontend
+  - backend/*
+  - persistence
+  - hosts
+  - infra
+  - docs/spec
+  - meta
+land_check_command: "dotnet test --no-build --logger 'console;verbosity=minimal'"
+skill_overrides_extra: { off: [], on: [] }
+claude_lanes_version: 0.1.0

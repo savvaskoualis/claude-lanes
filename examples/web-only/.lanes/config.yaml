@@ -1,0 +1,18 @@
+project: webapp
+project_path: /tmp/lanes-fixture-webapp
+main_branch: main
+worktree_naming: "{project}.{slug}"
+plans_dir: docs/plans
+specs_dir: docs/specs
+decisions_dir: docs/decisions
+deferred_dir: docs/deferred
+plan_filename_pattern: "{date}-{slug}.md"
+adr_filename_pattern: "{number}-{slug}.md"
+lanes:
+  - feature/*
+  - design-system
+  - infra
+  - docs
+land_check_command: "pnpm test && pnpm typecheck"
+skill_overrides_extra: { off: [], on: [] }
+claude_lanes_version: 0.1.0
