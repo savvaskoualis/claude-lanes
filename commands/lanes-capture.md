@@ -37,7 +37,7 @@ File: CLAUDE.md
 - Reference to project's internal docs site
 
 === suggested next action ===
-For upstream candidates, open a PR against github.com/savvask/claude-lanes:
+For upstream candidates, open a PR against github.com/savvaskoualis/claude-lanes:
   cd ~/projects/claude-lanes
   git checkout -b feat/<short-description>
   # apply the diffs shown above

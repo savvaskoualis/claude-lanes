@@ -3,7 +3,7 @@
 ## Dev setup
 
 ```bash
-git clone https://github.com/savvask/claude-lanes.git
+git clone https://github.com/savvaskoualis/claude-lanes.git
 cd claude-lanes
 brew install bash jq yq shellcheck bats-core  # or apt equivalents
 make all                                       # run every check

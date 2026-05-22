@@ -4,9 +4,9 @@
 
 If you discover a security issue in claude-lanes, please open a private security advisory via GitHub:
 
-  https://github.com/savvask/claude-lanes/security/advisories/new
+  https://github.com/savvaskoualis/claude-lanes/security/advisories/new
 
-Or contact the maintainer at https://github.com/savvask.
+Or contact the maintainer at https://github.com/savvaskoualis.
 
 Please do not file public issues for security problems.
 

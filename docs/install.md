@@ -17,7 +17,7 @@
 ## Clone + install
 
 ```bash
-git clone https://github.com/savvask/claude-lanes.git ~/projects/claude-lanes
+git clone https://github.com/savvaskoualis/claude-lanes.git ~/projects/claude-lanes
 cd ~/projects/claude-lanes
 ./install.sh
 ```

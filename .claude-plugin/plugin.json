@@ -4,9 +4,9 @@
   "description": "Lane-based parallel-plan workflow + standardised Claude Code setup.",
   "author": {
     "name": "Savvas Koualis",
-    "url": "https://github.com/savvask"
+    "url": "https://github.com/savvaskoualis"
   },
-  "homepage": "https://github.com/savvask/claude-lanes",
+  "homepage": "https://github.com/savvaskoualis/claude-lanes",
   "license": "MIT",
   "commands": "commands/*.md",
   "skills": "skills/*/SKILL.md"

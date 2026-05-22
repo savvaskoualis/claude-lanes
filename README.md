@@ -7,7 +7,7 @@
 ## 60-second install
 
 ```bash
-git clone https://github.com/savvask/claude-lanes.git ~/projects/claude-lanes
+git clone https://github.com/savvaskoualis/claude-lanes.git ~/projects/claude-lanes
 ~/projects/claude-lanes/install.sh           # symlinks bin/ into ~/.local/bin/
 cd <your-project>
 # enable plugin in .claude/settings.json (or let /lanes-init do it):
