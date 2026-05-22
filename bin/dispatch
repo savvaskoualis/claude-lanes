@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# bin/dispatch — fan a task out across active lanes by spawning claude subprocesses.
+# WARNING: costs money. Default = dry-run; pass --yes to actually fire.
+set -euo pipefail
+
+_RESOLVED="$(readlink "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
+LANES_ROOT="$(cd "$(dirname "$_RESOLVED")/.." && pwd)"
+
+# shellcheck source=../lib/config.sh
+# shellcheck disable=SC1091
+source "$LANES_ROOT/lib/config.sh"
+# shellcheck source=../lib/frontmatter.sh
+# shellcheck disable=SC1091
+source "$LANES_ROOT/lib/frontmatter.sh"
+
+# Cost guardrails (overridable via env or flag)
+DISPATCH_MAX_PARALLEL="${DISPATCH_MAX_PARALLEL:-3}"
+DISPATCH_MAX_TURNS="${DISPATCH_MAX_TURNS:-20}"
+dry_run=1
+task_file=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --yes) dry_run=0; shift ;;
+    --max-parallel) DISPATCH_MAX_PARALLEL="$2"; shift 2 ;;
+    --max-turns) DISPATCH_MAX_TURNS="$2"; shift 2 ;;
+    -h|--help) cat <<EOF
+Usage: dispatch [--yes] [--max-parallel N] [--max-turns N] <task-file>
+
+Fan a task out across active lanes by spawning a 'claude' subprocess per lane.
+
+⚠ COSTS MONEY. Default is dry-run. Pass --yes to actually fire.
+
+Options:
+  --yes                actually spawn (default: dry-run + planned-spawn output)
+  --max-parallel N     simultaneous spawn cap (default 3, env DISPATCH_MAX_PARALLEL)
+  --max-turns N        per-spawn --max-turns budget (default 20, env DISPATCH_MAX_TURNS)
+EOF
+       exit 0 ;;
+    *) task_file="$1"; shift ;;
+  esac
+done
+
+config_load
+
+PLANS_DIR="$CONFIG_ROOT/$CONFIG_PLANS_DIR"
+MANIFEST_DIR="$CONFIG_ROOT/.lanes/state/dispatch"
+mkdir -p "$MANIFEST_DIR"
+
+# ---------- helpers ----------
+
+read_fm_field() {
+  local file="$1" key="$2"
+  awk -v key="$key" '
+    BEGIN { in_fm=0 }
+    /^---[[:space:]]*$/ { if (in_fm == 0) { in_fm=1; next } else { exit } }
+    in_fm && $0 ~ "^" key ":" {
+      sub("^" key ":[[:space:]]*", "")
+      gsub(/^["'"'"'[:space:]]+|["'"'"'[:space:]]+$/, "")
+      print; exit
+    }
+  ' "$file"
+}
+
+collect_active_slugs() {
+  local f slug status wt
+  if [[ ! -d "$PLANS_DIR" ]]; then return; fi
+  for f in "$PLANS_DIR"/*.md; do
+    [[ -f "$f" ]] || continue
+    [[ "$(basename "$f")" == "_TEMPLATE.md" ]] && continue
+    status="$(read_fm_field "$f" status)"
+    [[ "$status" == "active" ]] || continue
+    slug="$(read_fm_field "$f" slug)"
+    [[ -n "$slug" ]] || continue
+    wt="$(read_fm_field "$f" worktree)"; wt="${wt/#\~/$HOME}"
+    printf '%s\t%s\n' "$slug" "$wt"
+  done
+}
+
+# ---------- manifest ----------
+
+MANIFEST_FILE="$MANIFEST_DIR/$(date +%s).log"
+{
+  echo "dispatch run: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "task_file: ${task_file:-<none>}"
+  echo "dry_run: $dry_run"
+  echo "max_parallel: $DISPATCH_MAX_PARALLEL"
+  echo "max_turns: $DISPATCH_MAX_TURNS"
+  echo "---"
+} > "$MANIFEST_FILE"
+
+# ---------- build spawn list ----------
+
+declare -a SLUGS=()
+declare -a WORKTREES=()
+while IFS=$'\t' read -r slug wt; do
+  SLUGS+=("$slug")
+  WORKTREES+=("$wt")
+done < <(collect_active_slugs)
+
+if [[ "${#SLUGS[@]}" -eq 0 ]]; then
+  echo "dispatch: no active lanes found in $PLANS_DIR" >&2
+  echo "no active lanes" >> "$MANIFEST_FILE"
+  exit 0
+fi
+
+task_prompt=""
+if [[ -n "$task_file" && -f "$task_file" ]]; then
+  task_prompt="$(cat "$task_file")"
+fi
+
+# ---------- spawn or dry-run ----------
+
+spawned=0
+for i in "${!SLUGS[@]}"; do
+  slug="${SLUGS[$i]}"
+  wt="${WORKTREES[$i]}"
+
+  if [[ -n "$task_prompt" ]]; then
+    prompt_esc="${task_prompt//\'/\'\\\'\'}"
+    cmd="claude --dangerously-skip-permissions --max-turns $DISPATCH_MAX_TURNS '$prompt_esc'"
+  else
+    cmd="claude --dangerously-skip-permissions --max-turns $DISPATCH_MAX_TURNS"
+  fi
+
+  if [[ "$dry_run" -eq 1 ]]; then
+    echo "would spawn: cd $wt && $cmd"
+    echo "would spawn: slug=$slug wt=$wt cmd=$cmd" >> "$MANIFEST_FILE"
+  else
+    echo "spawning: $slug in $wt"
+    echo "spawned: slug=$slug wt=$wt" >> "$MANIFEST_FILE"
+    (cd "$wt" && eval "$cmd") &
+    spawned=$((spawned + 1))
+    if [[ "$spawned" -ge "$DISPATCH_MAX_PARALLEL" ]]; then
+      wait
+      spawned=0
+    fi
+  fi
+done
+
+if [[ "$dry_run" -eq 0 ]]; then
+  wait
+  echo "dispatch: all spawns complete"
+fi
+
+echo "manifest: $MANIFEST_FILE"
