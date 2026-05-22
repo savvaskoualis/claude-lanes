@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install bash 4+ (macOS)
+        if: runner.os == 'macOS'
+        run: brew install bash
+
+      - name: Install jq + yq + shellcheck + bats
+        run: |
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            brew install jq yq shellcheck bats-core
+          else
+            sudo apt-get update
+            sudo apt-get install -y jq shellcheck
+            sudo wget -qO /usr/local/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+            sudo chmod +x /usr/local/bin/yq
+            git clone https://github.com/bats-core/bats-core.git /tmp/bats
+            cd /tmp/bats && sudo ./install.sh /usr/local
+          fi
+
+      - name: Verify dep versions
+        run: |
+          bash --version | head -1
+          jq --version
+          yq --version
+          shellcheck --version | head -2
+          bats --version
+
+      - name: shellcheck
+        run: ./tests/shellcheck.sh
+
+      - name: skill frontmatter lint
+        run: ./tests/skill-frontmatter-lint.sh
+
+      - name: bats tests
+        shell: bash
+        run: bats tests/bats/
+
+      - name: /lanes-init smoke against fixtures
+        run: ./tests/smoke/lanes-init-fixtures.sh
+
+  markdown:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DavidAnson/markdownlint-cli2-action@v16
+        with:
+          globs: |
+            docs/**/*.md
+            templates/*.md
+            skills/**/*.md
+            README.md
+            CHANGELOG.md
+            CONTRIBUTING.md
+
+  link-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: lycheeverse/lychee-action@v2
+        with:
+          args: --no-progress --exclude-mail './**/*.md'
+          fail: true
