@@ -1,0 +1,789 @@
+#!/usr/bin/env bash
+# bin/lane — worktree lifecycle for claude-lanes.
+# Subcommands: new switch status sync pause resume land locks gc doctor
+
+set -euo pipefail
+
+# Resolve plugin install root (handles symlink via install.sh)
+_RESOLVED="$(readlink "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
+LANES_ROOT="$(cd "$(dirname "$_RESOLVED")/.." && pwd)"
+
+# shellcheck source=../lib/config.sh
+# shellcheck disable=SC1091
+source "$LANES_ROOT/lib/config.sh"
+# shellcheck source=../lib/frontmatter.sh
+# shellcheck disable=SC1091
+source "$LANES_ROOT/lib/frontmatter.sh"
+# shellcheck source=../lib/locks.sh
+# shellcheck disable=SC1091
+source "$LANES_ROOT/lib/locks.sh"
+# shellcheck source=../lib/git.sh
+# shellcheck disable=SC1091
+source "$LANES_ROOT/lib/git.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: lane <subcommand> [args]
+
+Subcommands:
+  new <lane> <slug>     create new worktree + plan
+  switch [slug]         print "cd <worktree> && claude" for chosen plan
+  status                table of active+paused plans
+  sync [slug]           rebase plan branch on main
+  pause [slug]          flip status: active -> paused
+  resume [slug]         flip status: paused -> active
+  land [slug]           run land_check, ff-merge to main, remove worktree
+  locks                 print active locks, flag overlaps
+  gc                    prune landed worktrees, flag orphans
+  doctor                audit current worktree health
+  help                  this help
+EOF
+}
+
+# ---------- colors ---------------------------------------------------------
+
+if [[ -t 1 ]]; then
+  C_RESET=$'\e[0m'; C_DIM=$'\e[2m'; C_BOLD=$'\e[1m'
+  C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
+  C_CYAN=$'\e[36m'
+else
+  C_RESET=''; C_DIM=''; C_BOLD=''
+  C_RED=''; C_GREEN=''; C_YELLOW=''; C_CYAN=''
+fi
+
+# ---------- plan discovery helpers -----------------------------------------
+
+# All plans with `status: active` across all worktrees → newline-separated paths.
+# Deduplicates: only surfaces the copy inside its own declared worktree.
+list_active_plans() {
+  local seen_slugs=""
+  local wt
+  while IFS= read -r wt; do
+    local plans_abs="$wt/$CONFIG_PLANS_DIR"
+    [[ -d "$plans_abs" ]] || continue
+    local f
+    for f in "$plans_abs"/*.md; do
+      [[ -f "$f" ]] || continue
+      [[ "$(frontmatter_read "$f" status)" == "active" ]] || continue
+      local slug declared_wt
+      slug="$(frontmatter_read "$f" slug)"
+      declared_wt="$(frontmatter_read "$f" worktree)"
+      declared_wt="${declared_wt/#\~/$HOME}"
+      [[ "$declared_wt" == "$wt" ]] || continue
+      case " $seen_slugs " in *" $slug "*) continue ;; esac
+      seen_slugs="$seen_slugs $slug"
+      echo "$f"
+    done
+  done < <(git -C "$CONFIG_ROOT" worktree list --porcelain | awk '/^worktree / { print substr($0, 10) }')
+}
+
+# ---------- interactive prompts --------------------------------------------
+
+is_tty() { [[ -t 0 && -t 2 ]]; }
+
+# Pick from a newline-separated list piped on stdin.
+pick_from() {
+  local label="${1:-select}"
+  local -a items=()
+  local line
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && items+=("$line")
+  done
+  if [[ "${#items[@]}" -eq 0 ]]; then
+    echo "${C_RED}${label}: no candidates${C_RESET}" >&2
+    return 1
+  fi
+  if [[ "${#items[@]}" -eq 1 ]]; then
+    echo "${C_DIM}${label}: only one — ${items[0]}${C_RESET}" >&2
+    echo "${items[0]}"
+    return 0
+  fi
+  local PS3="${C_BOLD}${label}: ${C_RESET}"
+  local choice
+  select choice in "${items[@]}"; do
+    if [[ -n "$choice" ]]; then echo "$choice"; return 0; fi
+    echo "${C_DIM}invalid — pick a number${C_RESET}" >&2
+  done < /dev/tty
+}
+
+pick_active_slug() {
+  local label="${1:-active plan}"
+  local plan
+  while IFS= read -r plan; do
+    [[ -z "$plan" ]] && continue
+    frontmatter_read "$plan" slug
+  done < <(list_active_plans) | pick_from "$label"
+}
+
+pick_paused_slug() {
+  local label="${1:-paused plan}"
+  local wt plan declared_wt status slug
+  {
+    while IFS= read -r wt; do
+      local plans_abs="$wt/$CONFIG_PLANS_DIR"
+      [[ -d "$plans_abs" ]] || continue
+      for plan in "$plans_abs"/*.md; do
+        [[ -f "$plan" ]] || continue
+        status="$(frontmatter_read "$plan" status)"
+        [[ "$status" == "paused" ]] || continue
+        declared_wt="$(frontmatter_read "$plan" worktree)"
+        declared_wt="${declared_wt/#\~/$HOME}"
+        [[ "$declared_wt" == "$wt" ]] || continue
+        frontmatter_read "$plan" slug
+      done
+    done < <(git -C "$CONFIG_ROOT" worktree list --porcelain | awk '/^worktree / { print substr($0, 10) }')
+  } | pick_from "$label"
+}
+
+prompt_lane() {
+  if (( ${#CONFIG_LANES[@]} == 0 )); then
+    local lane_in
+    read -rp "${C_BOLD}lane${C_RESET} (e.g. backend/auth, infra): " lane_in < /dev/tty
+    echo "$lane_in"
+    return 0
+  fi
+  echo "${C_BOLD}Pick a lane:${C_RESET}" >&2
+  local PS3="${C_BOLD}lane: ${C_RESET}"
+  local choice
+  select choice in "${CONFIG_LANES[@]}"; do
+    [[ -n "$choice" ]] && { echo "$choice"; return 0; }
+    echo "${C_DIM}invalid — pick a number${C_RESET}" >&2
+  done < /dev/tty
+}
+
+prompt_slug() {
+  local s
+  while true; do
+    read -rp "${C_BOLD}slug${C_RESET} (kebab-case): " s < /dev/tty
+    if [[ "$s" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then echo "$s"; return 0; fi
+    echo "  ${C_DIM}invalid — must match ^[a-z0-9][a-z0-9-]*\$${C_RESET}" >&2
+  done
+}
+
+confirm() {
+  local prompt="${1:-confirm}"
+  local ans
+  read -rp "${C_BOLD}${prompt}${C_RESET} [y/N] " ans < /dev/tty
+  [[ "$ans" =~ ^[Yy]$ ]]
+}
+
+# ---------- slug → plan-file resolver --------------------------------------
+# Echoes "<plan_path><TAB><wt_path>" on success; non-zero on miss.
+
+find_plan_by_slug() {
+  local target_slug="$1"
+  local wt plan declared_slug declared_wt
+  while IFS= read -r wt; do
+    local plans_abs="$wt/$CONFIG_PLANS_DIR"
+    [[ -d "$plans_abs" ]] || continue
+    for plan in "$plans_abs"/*.md; do
+      [[ -f "$plan" ]] || continue
+      declared_slug="$(frontmatter_read "$plan" slug)"
+      [[ "$declared_slug" == "$target_slug" ]] || continue
+      declared_wt="$(frontmatter_read "$plan" worktree)"
+      declared_wt="${declared_wt/#\~/$HOME}"
+      [[ "$declared_wt" == "$wt" ]] || continue
+      printf '%s\t%s\n' "$plan" "$wt"
+      return 0
+    done
+  done < <(git -C "$CONFIG_ROOT" worktree list --porcelain | awk '/^worktree / { print substr($0, 10) }')
+  return 1
+}
+
+# ---------- verbs ----------------------------------------------------------
+
+cmd_new() {
+  config_load || exit 1
+  local lane="${1:-}" slug="${2:-}"
+
+  if [[ -z "$lane" || -z "$slug" ]]; then
+    if ! is_tty; then
+      echo "lane new: missing arguments and not a TTY. Usage: lane new <lane> <slug>" >&2
+      exit 2
+    fi
+    [[ -z "$lane" ]] && lane="$(prompt_lane)"
+    [[ -z "$slug" ]] && slug="$(prompt_slug)"
+  fi
+
+  if [[ ! "$slug" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+    echo "lane: slug must match [a-z0-9-]+ (got: $slug)" >&2; return 64
+  fi
+
+  if ! config_lane_allowed "$lane"; then
+    echo "lane: '$lane' not in whitelist. Edit .lanes/config.yaml or pick from:" >&2
+    if (( ${#CONFIG_LANES[@]} > 0 )); then
+      printf '  %s\n' "${CONFIG_LANES[@]}" >&2
+    else
+      echo "  (whitelist empty)" >&2
+    fi
+    return 64
+  fi
+
+  local branch="plan/$slug"
+  if git_branch_exists "$branch"; then
+    echo "lane: branch $branch already exists. Use 'lane resume $slug' or pick a new slug." >&2
+    return 1
+  fi
+  if git_dirty; then
+    echo "lane: working tree dirty — commit or stash first:" >&2
+    git status --short >&2
+    return 1
+  fi
+
+  local worktree_path plan_filename plan_path
+  worktree_path="$(config_worktree_abspath "$slug")"
+  plan_filename="$(config_render_plan_filename "$(date +%F)" "$slug")"
+  plan_path="$CONFIG_ROOT/$CONFIG_PLANS_DIR/$plan_filename"
+  mkdir -p "$CONFIG_ROOT/$CONFIG_PLANS_DIR"
+
+  echo "${C_CYAN}->${C_RESET} creating worktree ${worktree_path} on branch ${branch}..."
+  git worktree add "$worktree_path" -b "$branch" "$CONFIG_MAIN_BRANCH" >/dev/null
+
+  cat > "$plan_path" <<EOF
+---
+slug: $slug
+lane: $lane
+branch: $branch
+worktree: $worktree_path
+status: active
+started: $(date +%F)
+locks: []
+---
+
+# $slug
+
+(Write plan body.)
+EOF
+
+  cat <<EOF
+
+${C_GREEN}OK${C_RESET} lane created
+  slug:     ${C_BOLD}${slug}${C_RESET}
+  lane:     ${lane}
+  branch:   ${branch}
+  worktree: ${worktree_path}
+  plan:     ${plan_path}
+
+${C_DIM}next:${C_RESET} cd ${worktree_path} && claude
+EOF
+}
+
+cmd_status() {
+  config_load || exit 1
+  printf "${C_BOLD}%-22s %-22s %-26s %-6s %-10s %s${C_RESET}\n" \
+    "SLUG" "LANE" "BRANCH" "DIRTY" "↑/↓ main" "LAST"
+
+  local count=0
+  local plan
+  while IFS= read -r plan; do
+    [[ -z "$plan" ]] && continue
+    count=$((count+1))
+    local slug lane branch wt status
+    slug="$(frontmatter_read "$plan" slug)"
+    lane="$(frontmatter_read "$plan" lane)"
+    branch="$(frontmatter_read "$plan" branch)"
+    wt="$(frontmatter_read "$plan" worktree)"
+    wt="${wt/#\~/$HOME}"
+    status="$(frontmatter_read "$plan" status)"
+
+    local dirty="-" ahead_behind="-" last="-"
+    if [[ -d "$wt/.git" || -f "$wt/.git" ]]; then
+      dirty="$(git -C "$wt" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+      local ahead behind
+      read -r ahead behind < <(git -C "$wt" rev-list --left-right --count "HEAD...$CONFIG_MAIN_BRANCH" 2>/dev/null | awk '{print $1, $2}' || echo "0 0")
+      ahead_behind="${ahead}/${behind}"
+      last="$(git -C "$wt" log -1 --format='%h %s' 2>/dev/null | cut -c1-50)"
+    else
+      dirty="${C_RED}gone${C_RESET}"
+    fi
+
+    local dirty_disp="$dirty"
+    if [[ "$dirty" =~ ^[0-9]+$ && "$dirty" -gt 0 ]]; then
+      dirty_disp="${C_YELLOW}${dirty}${C_RESET}"
+    fi
+
+    printf "%-22s %-22s %-26s %-6b %-10s %s\n" \
+      "$slug" "$lane" "$branch" "$dirty_disp" "$ahead_behind" "$last"
+  done < <(list_active_plans)
+
+  if [[ "$count" -eq 0 ]]; then
+    echo "${C_DIM}(no active plans)${C_RESET}"
+  fi
+}
+
+cmd_switch() {
+  config_load || exit 1
+  local slug="${1:-}"
+  if [[ -z "$slug" ]]; then
+    if ! is_tty; then
+      echo "lane switch: missing slug and not a TTY. Usage: lane switch <slug>" >&2
+      exit 2
+    fi
+    slug="$(pick_active_slug "switch to")" || exit 1
+  fi
+
+  local plan wt
+  plan="$(list_active_plans | while IFS= read -r f; do
+    [[ "$(frontmatter_read "$f" slug)" == "$slug" ]] && echo "$f" && break
+  done)"
+
+  if [[ -z "$plan" ]]; then
+    echo "lane switch: no active plan with slug '$slug'" >&2
+    echo "${C_DIM}hint: run \`lane status\` to list active plans${C_RESET}" >&2
+    exit 1
+  fi
+
+  wt="$(frontmatter_read "$plan" worktree)"
+  wt="${wt/#\~/$HOME}"
+
+  if [[ ! -d "$wt" ]]; then
+    echo "lane switch: worktree path missing: $wt" >&2
+    exit 1
+  fi
+
+  echo "${C_GREEN}→${C_RESET} switch to ${C_BOLD}${slug}${C_RESET}"
+  echo
+  echo "  ${C_BOLD}cd ${wt} && claude${C_RESET}"
+  echo
+  echo "${C_DIM}(copy the line above; \`claude\` will auto-restore the worktree's checkpoint)${C_RESET}"
+}
+
+cmd_sync() {
+  config_load || exit 1
+  local slug="${1:-}"
+  if [[ -z "$slug" ]]; then
+    if ! is_tty; then
+      echo "lane sync: missing slug and not a TTY. Usage: lane sync <slug>" >&2
+      exit 2
+    fi
+    slug="$(pick_active_slug "sync")" || exit 1
+  fi
+
+  local found plan wt
+  if ! found="$(find_plan_by_slug "$slug")"; then
+    echo "lane sync: no plan with slug '$slug'" >&2
+    exit 1
+  fi
+  plan="${found%%$'\t'*}"
+  wt="${found##*$'\t'}"
+
+  if [[ -n "$(git -C "$wt" status --porcelain)" ]]; then
+    echo "lane sync: worktree has uncommitted changes — commit or stash first" >&2
+    git -C "$wt" status --short
+    exit 1
+  fi
+
+  echo "${C_CYAN}->${C_RESET} fetching origin..."
+  git -C "$wt" fetch origin --quiet 2>&1 | grep -v '^$' || true
+
+  echo "${C_CYAN}->${C_RESET} rebasing onto ${CONFIG_MAIN_BRANCH}..."
+  if ! git -C "$wt" rebase "$CONFIG_MAIN_BRANCH" 2>&1 | tail -20; then
+    echo
+    echo "${C_RED}lane sync: rebase hit a conflict${C_RESET}"
+    echo "${C_DIM}files needing resolution:${C_RESET}"
+    git -C "$wt" diff --name-only --diff-filter=U
+    echo
+    echo "${C_DIM}resolve, then: git -C ${wt} rebase --continue${C_RESET}"
+    echo "${C_DIM}or abort: git -C ${wt} rebase --abort${C_RESET}"
+    exit 1
+  fi
+
+  local ab ahead behind
+  ab="$(git -C "$wt" rev-list --left-right --count "HEAD...$CONFIG_MAIN_BRANCH" 2>/dev/null | awk '{print $1, $2}' || echo "0 0")"
+  ahead="${ab%% *}"; behind="${ab##* }"
+  echo
+  echo "${C_GREEN}OK${C_RESET} ${slug} rebased; now ${ahead} ahead / ${behind} behind ${CONFIG_MAIN_BRANCH}"
+}
+
+cmd_pause() {
+  config_load || exit 1
+  local slug="${1:-}"
+  if [[ -z "$slug" ]]; then
+    if ! is_tty; then
+      echo "lane pause: missing slug and not a TTY" >&2; exit 2
+    fi
+    slug="$(pick_active_slug "pause")" || exit 1
+  fi
+  local found plan
+  found="$(find_plan_by_slug "$slug")" || { echo "lane pause: no plan '$slug'" >&2; exit 1; }
+  plan="${found%%$'\t'*}"
+  frontmatter_write "$plan" status paused
+  echo "${C_GREEN}OK${C_RESET} ${slug} status -> paused"
+  echo "${C_DIM}(plan file edit in worktree is uncommitted; commit when ready)${C_RESET}"
+}
+
+cmd_resume() {
+  config_load || exit 1
+  local slug="${1:-}"
+  if [[ -z "$slug" ]]; then
+    if ! is_tty; then
+      echo "lane resume: missing slug and not a TTY" >&2; exit 2
+    fi
+    slug="$(pick_paused_slug "resume")" || exit 1
+  fi
+  local found plan
+  found="$(find_plan_by_slug "$slug")" || { echo "lane resume: no plan '$slug'" >&2; exit 1; }
+  plan="${found%%$'\t'*}"
+  frontmatter_write "$plan" status active
+  echo "${C_GREEN}OK${C_RESET} ${slug} status -> active"
+}
+
+cmd_land() {
+  config_load || exit 1
+  local slug="${1:-}"
+  if [[ -z "$slug" ]]; then
+    if ! is_tty; then
+      echo "lane land: missing slug and not a TTY. Usage: lane land <slug>" >&2
+      exit 2
+    fi
+    slug="$(pick_active_slug "land")" || exit 1
+  fi
+
+  local found plan wt branch
+  if ! found="$(find_plan_by_slug "$slug")"; then
+    echo "lane land: no plan with slug '$slug'" >&2
+    exit 1
+  fi
+  plan="${found%%$'\t'*}"
+  wt="${found##*$'\t'}"
+  branch="$(frontmatter_read "$plan" branch)"
+  if [[ -z "$branch" ]]; then
+    echo "lane land: plan has no branch field" >&2
+    exit 1
+  fi
+
+  # Run land_check_command if configured
+  if [[ -n "${CONFIG_LAND_CHECK_COMMAND:-}" ]]; then
+    echo "${C_CYAN}->${C_RESET} running land_check_command: $CONFIG_LAND_CHECK_COMMAND"
+    if ! (cd "$wt" && eval "$CONFIG_LAND_CHECK_COMMAND"); then
+      echo "${C_RED}lane land: land_check_command failed — fix before landing${C_RESET}" >&2
+      exit 1
+    fi
+  fi
+
+  if is_tty; then
+    local ab ahead behind dirty
+    ab="$(git -C "$wt" rev-list --left-right --count "HEAD...$CONFIG_MAIN_BRANCH" 2>/dev/null | awk '{print $1, $2}' || echo "? ?")"
+    ahead="${ab%% *}"; behind="${ab##* }"
+    dirty="$(git -C "$wt" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+    echo
+    echo "${C_BOLD}About to land${C_RESET}"
+    echo "  slug:     ${slug}"
+    echo "  branch:   ${branch} (${ahead} ahead / ${behind} behind ${CONFIG_MAIN_BRANCH})"
+    echo "  worktree: ${wt} (dirty: ${dirty})"
+    echo "  effect:   rebase -> ff-merge to ${CONFIG_MAIN_BRANCH} -> remove worktree -> delete branch"
+    echo
+    if ! confirm "proceed?"; then
+      echo "${C_DIM}aborted${C_RESET}"
+      return 1
+    fi
+  fi
+
+  # Flip status BEFORE landing so the merged plan file reflects landed.
+  echo "${C_CYAN}->${C_RESET} flipping status to landed in plan file..."
+  frontmatter_write "$plan" status landed
+  git -C "$wt" add "$plan"
+  git -C "$wt" commit --quiet -m "chore(plan): ${slug} status -> landed"
+
+  if [[ -n "$(git -C "$wt" status --porcelain)" ]]; then
+    echo "${C_RED}lane land: worktree still dirty after status flip${C_RESET}" >&2
+    git -C "$wt" status --short
+    exit 1
+  fi
+
+  echo "${C_CYAN}->${C_RESET} fetching origin..."
+  git -C "$wt" fetch origin --quiet || true
+
+  echo "${C_CYAN}->${C_RESET} rebasing onto ${CONFIG_MAIN_BRANCH}..."
+  if ! git -C "$wt" rebase "$CONFIG_MAIN_BRANCH" >/dev/null 2>&1; then
+    echo "${C_RED}lane land: rebase hit a conflict — resolve manually then retry${C_RESET}" >&2
+    git -C "$wt" diff --name-only --diff-filter=U >&2
+    exit 1
+  fi
+
+  echo "${C_CYAN}->${C_RESET} fast-forwarding ${CONFIG_MAIN_BRANCH} to ${branch}..."
+  local main_wt
+  main_wt="$(git -C "$CONFIG_ROOT" worktree list --porcelain \
+    | awk "/^worktree / { w=substr(\$0, 10) } /^branch refs\\/heads\\/${CONFIG_MAIN_BRANCH}\$/ { print w; exit }")"
+  if [[ -n "$main_wt" ]]; then
+    git -C "$main_wt" merge --ff-only "$branch" >/dev/null
+  else
+    local sha
+    sha="$(git -C "$wt" rev-parse HEAD)"
+    git -C "$CONFIG_ROOT" update-ref "refs/heads/$CONFIG_MAIN_BRANCH" "$sha"
+  fi
+
+  echo "${C_CYAN}->${C_RESET} removing worktree ${wt}..."
+  git -C "$CONFIG_ROOT" worktree remove "$wt"
+
+  echo "${C_CYAN}->${C_RESET} deleting branch ${branch}..."
+  git -C "$CONFIG_ROOT" branch -d "$branch" >/dev/null
+
+  echo
+  echo "${C_GREEN}OK${C_RESET} ${slug} landed on ${CONFIG_MAIN_BRANCH}"
+  echo "${C_DIM}(plan file with status: landed now lives on ${CONFIG_MAIN_BRANCH})${C_RESET}"
+}
+
+cmd_locks() {
+  config_load || exit 1
+  local -a plans=()
+  local p
+  while IFS= read -r p; do plans+=("$p"); done < <(list_active_plans)
+  if [[ "${#plans[@]}" -eq 0 ]]; then
+    echo "${C_DIM}(no active plans)${C_RESET}"
+    return 0
+  fi
+
+  local conflicts=0
+  local i j a_plan b_plan a_slug b_slug a_lock b_lock
+  for ((i=0; i<${#plans[@]}; i++)); do
+    a_plan="${plans[$i]}"
+    a_slug="$(frontmatter_read "$a_plan" slug)"
+    while IFS= read -r a_lock; do
+      for ((j=i+1; j<${#plans[@]}; j++)); do
+        b_plan="${plans[$j]}"
+        b_slug="$(frontmatter_read "$b_plan" slug)"
+        while IFS= read -r b_lock; do
+          if [[ "$a_lock" == "$b_lock" ]]; then
+            echo "${C_RED}overlap${C_RESET} ${a_lock}"
+            echo "  ${a_slug}  <->  ${b_slug}"
+            conflicts=$((conflicts+1))
+          fi
+        done < <(frontmatter_locks "$b_plan")
+      done
+    done < <(frontmatter_locks "$a_plan")
+  done
+
+  if [[ "$conflicts" -eq 0 ]]; then
+    echo "${C_GREEN}OK${C_RESET} no literal lock overlaps across ${#plans[@]} active plan(s)"
+  else
+    echo
+    echo "${C_RED}${conflicts} overlap(s) detected${C_RESET} — resolve by splitting the plan, narrowing locks, or merging serially"
+    return 1
+  fi
+}
+
+cmd_gc() {
+  config_load || exit 1
+  local removed=0 flagged=0
+
+  # Pass 1: prune landed worktrees
+  local wt
+  while IFS= read -r wt; do
+    local plans_abs="$wt/$CONFIG_PLANS_DIR"
+    [[ -d "$plans_abs" ]] || continue
+    [[ "$wt" == "$CONFIG_ROOT" ]] && continue
+    local plan="" p status branch
+    for p in "$plans_abs"/*.md; do
+      [[ -f "$p" ]] || continue
+      local dwt
+      dwt="$(frontmatter_read "$p" worktree)"
+      dwt="${dwt/#\~/$HOME}"
+      if [[ "$dwt" == "$wt" ]]; then plan="$p"; break; fi
+    done
+    [[ -n "$plan" ]] || continue
+    status="$(frontmatter_read "$plan" status)"
+    branch="$(frontmatter_read "$plan" branch)"
+    if [[ "$status" == "landed" ]]; then
+      echo "${C_CYAN}->${C_RESET} prune landed worktree ${wt}..."
+      git -C "$CONFIG_ROOT" worktree remove "$wt" 2>/dev/null || rm -rf "$wt"
+      git -C "$CONFIG_ROOT" branch -D "$branch" 2>/dev/null || true
+      removed=$((removed+1))
+    fi
+  done < <(git -C "$CONFIG_ROOT" worktree list --porcelain | awk '/^worktree / { print substr($0, 10) }')
+
+  # Pass 2: flag orphaned plan/* branches (no worktree)
+  local b
+  while IFS= read -r b; do
+    [[ -z "$b" ]] && continue
+    local has_wt
+    has_wt="$(git -C "$CONFIG_ROOT" worktree list --porcelain | awk -v br="$b" '/^branch / { if ($2 == "refs/heads/" br) print "y" }')"
+    if [[ -z "$has_wt" ]]; then
+      echo "${C_YELLOW}!${C_RESET} orphan branch ${b} (no worktree)"
+      flagged=$((flagged+1))
+    fi
+  done < <(git -C "$CONFIG_ROOT" for-each-ref --format='%(refname:short)' refs/heads/plan/ 2>/dev/null)
+
+  echo
+  echo "${C_GREEN}OK${C_RESET} gc: pruned ${removed}, flagged ${flagged}"
+  if [[ "$flagged" -gt 0 ]]; then
+    echo "${C_DIM}(delete an orphan branch with: git branch -D <branch>)${C_RESET}"
+  fi
+}
+
+cmd_doctor() {
+  config_load || exit 1
+  local warns=0 errs=0
+
+  local quiet=0
+  if [[ "${1:-}" == "--quiet" ]]; then quiet=1; fi
+
+  emit() {
+    local level="$1"; shift
+    local msg="$*"
+    local prefix
+    case "$level" in
+      ok)   prefix="${C_GREEN}OK  ${C_RESET}" ;;
+      warn) prefix="${C_YELLOW}WARN${C_RESET}"; warns=$((warns+1)) ;;
+      err)  prefix="${C_RED}ERR ${C_RESET}";   errs=$((errs+1)) ;;
+    esac
+    if [[ "$quiet" -eq 1 && "$level" == "ok" ]]; then return; fi
+    echo "${prefix} ${msg}"
+  }
+
+  # 1. Canonical health
+  local canon_branch canon_dirty
+  canon_branch="$(git -C "$CONFIG_ROOT" branch --show-current 2>/dev/null)"
+  canon_dirty="$(git -C "$CONFIG_ROOT" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+  if [[ "$canon_branch" == "$CONFIG_MAIN_BRANCH" && "$canon_dirty" == "0" ]]; then
+    emit ok "canonical on ${CONFIG_MAIN_BRANCH}, clean"
+  elif [[ "$canon_branch" != "$CONFIG_MAIN_BRANCH" ]]; then
+    emit warn "canonical not on ${CONFIG_MAIN_BRANCH} (on '${canon_branch}')"
+  fi
+  if [[ "$canon_dirty" != "0" ]]; then
+    emit warn "canonical has ${canon_dirty} uncommitted file(s) on ${canon_branch} — commit or stash to keep ${CONFIG_MAIN_BRANCH} clean"
+  fi
+
+  # 2. Active plans — dirty + behind
+  local n_active=0
+  local plan slug wt ahead behind dirty
+  while IFS= read -r plan; do
+    [[ -z "$plan" ]] && continue
+    n_active=$((n_active+1))
+    slug="$(frontmatter_read "$plan" slug)"
+    wt="$(frontmatter_read "$plan" worktree)"
+    wt="${wt/#\~/$HOME}"
+    if [[ ! -d "$wt" ]]; then
+      emit err "${slug}: declared worktree missing at ${wt}"
+      continue
+    fi
+    dirty="$(git -C "$wt" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+    local ab
+    ab="$(git -C "$wt" rev-list --left-right --count "HEAD...$CONFIG_MAIN_BRANCH" 2>/dev/null | awk '{print $1, $2}' || echo "0 0")"
+    ahead="${ab%% *}"; behind="${ab##* }"
+    if [[ "$behind" -gt 5 ]]; then
+      emit warn "${slug}: ${behind} commits behind ${CONFIG_MAIN_BRANCH} — run: lane sync ${slug}"
+    fi
+    if [[ "$dirty" != "0" ]]; then
+      emit warn "${slug}: ${dirty} uncommitted file(s) in worktree"
+    fi
+  done < <(list_active_plans)
+  if [[ "$n_active" -eq 0 ]]; then
+    emit ok "no active plans"
+  else
+    emit ok "${n_active} active plan(s) checked"
+  fi
+
+  # 3. Lock overlaps
+  local -a plans=()
+  local p
+  while IFS= read -r p; do plans+=("$p"); done < <(list_active_plans)
+  if [[ "${#plans[@]}" -gt 1 ]]; then
+    local i j a_plan b_plan a_slug2 b_slug2 a_lock b_lock found_overlap=0
+    for ((i=0; i<${#plans[@]}; i++)); do
+      a_plan="${plans[$i]}"
+      a_slug2="$(frontmatter_read "$a_plan" slug)"
+      while IFS= read -r a_lock; do
+        for ((j=i+1; j<${#plans[@]}; j++)); do
+          b_plan="${plans[$j]}"
+          b_slug2="$(frontmatter_read "$b_plan" slug)"
+          while IFS= read -r b_lock; do
+            if [[ "$a_lock" == "$b_lock" ]]; then
+              emit warn "lock overlap '${a_lock}' between ${a_slug2} and ${b_slug2}"
+              found_overlap=1
+            fi
+          done < <(frontmatter_locks "$b_plan")
+        done
+      done < <(frontmatter_locks "$a_plan")
+    done
+    if [[ "$found_overlap" -eq 0 ]]; then
+      emit ok "no lock overlaps across ${#plans[@]} active plan(s)"
+    fi
+  fi
+
+  # 4. Paused plans aged > 14 days
+  local wt2 declared_wt status_v started_v age_days
+  while IFS= read -r wt2; do
+    local plans_abs2="$wt2/$CONFIG_PLANS_DIR"
+    [[ -d "$plans_abs2" ]] || continue
+    for plan in "$plans_abs2"/*.md; do
+      [[ -f "$plan" ]] || continue
+      status_v="$(frontmatter_read "$plan" status)"
+      [[ "$status_v" == "paused" ]] || continue
+      declared_wt="$(frontmatter_read "$plan" worktree)"
+      declared_wt="${declared_wt/#\~/$HOME}"
+      [[ "$declared_wt" == "$wt2" ]] || continue
+      slug="$(frontmatter_read "$plan" slug)"
+      started_v="$(frontmatter_read "$plan" started)"
+      if [[ -n "$started_v" ]]; then
+        local secs
+        secs="$(date -j -f '%Y-%m-%d' "$started_v" '+%s' 2>/dev/null || date -d "$started_v" '+%s' 2>/dev/null || echo 0)"
+        if [[ "$secs" != "0" ]]; then
+          age_days=$(( ($(date +%s) - secs) / 86400 ))
+          if [[ "$age_days" -gt 14 ]]; then
+            emit warn "${slug}: paused ${age_days} days — still relevant?"
+          fi
+        fi
+      fi
+    done
+  done < <(git -C "$CONFIG_ROOT" worktree list --porcelain | awk '/^worktree / { print substr($0, 10) }')
+
+  # 5. Orphans
+  local b
+  while IFS= read -r b; do
+    [[ -z "$b" ]] && continue
+    local has_wt
+    has_wt="$(git -C "$CONFIG_ROOT" worktree list --porcelain | awk -v br="$b" '/^branch / { if ($2 == "refs/heads/" br) print "y" }')"
+    if [[ -z "$has_wt" ]]; then
+      emit warn "orphan branch ${b} (no worktree) — run: lane gc or git branch -D ${b}"
+    fi
+  done < <(git -C "$CONFIG_ROOT" for-each-ref --format='%(refname:short)' refs/heads/plan/ 2>/dev/null)
+
+  # 6. Landed-but-not-gc'd worktrees
+  while IFS= read -r wt2; do
+    local plans_abs2="$wt2/$CONFIG_PLANS_DIR"
+    [[ -d "$plans_abs2" ]] || continue
+    [[ "$wt2" == "$CONFIG_ROOT" ]] && continue
+    for plan in "$plans_abs2"/*.md; do
+      [[ -f "$plan" ]] || continue
+      declared_wt="$(frontmatter_read "$plan" worktree)"
+      declared_wt="${declared_wt/#\~/$HOME}"
+      [[ "$declared_wt" == "$wt2" ]] || continue
+      status_v="$(frontmatter_read "$plan" status)"
+      if [[ "$status_v" == "landed" ]]; then
+        slug="$(frontmatter_read "$plan" slug)"
+        emit warn "${slug}: status: landed but worktree still at ${wt2} — run: lane gc"
+      fi
+    done
+  done < <(git -C "$CONFIG_ROOT" worktree list --porcelain | awk '/^worktree / { print substr($0, 10) }')
+
+  echo
+  if [[ "$errs" -gt 0 ]]; then
+    echo "${C_RED}doctor: ${errs} error(s), ${warns} warning(s)${C_RESET}"
+    return 2
+  elif [[ "$warns" -gt 0 ]]; then
+    echo "${C_YELLOW}doctor: ${warns} warning(s)${C_RESET}"
+    return 1
+  else
+    echo "${C_GREEN}doctor: clean${C_RESET}"
+    return 0
+  fi
+}
+
+# ---------- dispatch -------------------------------------------------------
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  new)     cmd_new "$@" ;;
+  switch)  cmd_switch "$@" ;;
+  status)  cmd_status "$@" ;;
+  sync)    cmd_sync "$@" ;;
+  pause)   cmd_pause "$@" ;;
+  resume)  cmd_resume "$@" ;;
+  land)    cmd_land "$@" ;;
+  locks)   cmd_locks "$@" ;;
+  gc)      cmd_gc "$@" ;;
+  doctor)  cmd_doctor "$@" ;;
+  help|--help|-h) usage ;;
+  *) echo "lane: unknown subcommand '$cmd'" >&2; usage >&2; exit 64 ;;
+esac
