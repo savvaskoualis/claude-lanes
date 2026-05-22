@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# bin/board — dashboard of active and paused lanes.
+set -euo pipefail
+
+_RESOLVED="$(readlink "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
+LANES_ROOT="$(cd "$(dirname "$_RESOLVED")/.." && pwd)"
+
+# shellcheck source=../lib/config.sh
+# shellcheck disable=SC1091
+source "$LANES_ROOT/lib/config.sh"
+# shellcheck source=../lib/frontmatter.sh
+# shellcheck disable=SC1091
+source "$LANES_ROOT/lib/frontmatter.sh"
+# shellcheck source=../lib/git.sh
+# shellcheck disable=SC1091
+source "$LANES_ROOT/lib/git.sh"
+
+terse=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --terse) terse=1; shift ;;
+    -h|--help) echo "usage: board [--terse]"; exit 0 ;;
+    *) echo "unknown arg: $1" >&2; exit 64 ;;
+  esac
+done
+
+config_load
+
+C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'
+C_GREEN=$'\033[32m'; C_YELLOW=$'\033[33m'
+
+PLANS_DIR="$CONFIG_ROOT/$CONFIG_PLANS_DIR"
+
+# ---------- helpers ----------
+
+read_fm_field() {
+  local file="$1" key="$2"
+  awk -v key="$key" '
+    BEGIN { in_fm=0 }
+    /^---[[:space:]]*$/ { if (in_fm == 0) { in_fm=1; next } else { exit } }
+    in_fm && $0 ~ "^" key ":" {
+      sub("^" key ":[[:space:]]*", "")
+      gsub(/^["'"'"'[:space:]]+|["'"'"'[:space:]]+$/, "")
+      print; exit
+    }
+  ' "$file"
+}
+
+git_ahead_behind() {
+  local branch="$1" main="$CONFIG_MAIN_BRANCH"
+  local ahead behind
+  ahead="$(git -C "$CONFIG_ROOT" rev-list --count "${main}..${branch}" 2>/dev/null || echo 0)"
+  behind="$(git -C "$CONFIG_ROOT" rev-list --count "${branch}..${main}" 2>/dev/null || echo 0)"
+  echo "${ahead}↑${behind}↓"
+}
+
+worktree_dirty() {
+  local wt="$1"
+  if [[ ! -d "$wt" ]]; then
+    echo "?"
+    return
+  fi
+  local n
+  n="$(git -C "$wt" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+  if [[ "$n" -gt 0 ]]; then echo "${n}!"; else echo "clean"; fi
+}
+
+worktree_last_commit() {
+  local wt="$1"
+  if [[ ! -d "$wt" ]]; then
+    echo "(no wt)"
+    return
+  fi
+  git -C "$wt" log -1 --format="%cr" 2>/dev/null || echo "?"
+}
+
+# ---------- collect plans ----------
+
+declare -a PLAN_FILES=()
+if [[ -d "$PLANS_DIR" ]]; then
+  for f in "$PLANS_DIR"/*.md; do
+    [[ -f "$f" ]] || continue
+    [[ "$(basename "$f")" == "_TEMPLATE.md" ]] && continue
+    PLAN_FILES+=("$f")
+  done
+fi
+
+# ---------- terse mode: one line per ACTIVE plan ----------
+
+if [[ "$terse" -eq 1 ]]; then
+  for f in "${PLAN_FILES[@]+"${PLAN_FILES[@]}"}"; do
+    status="$(read_fm_field "$f" status)"
+    [[ "$status" == "active" ]] || continue
+    slug="$(read_fm_field "$f" slug)"
+    branch="$(read_fm_field "$f" branch)"
+    wt="$(read_fm_field "$f" worktree)"; wt="${wt/#\~/$HOME}"
+    ab="$(git_ahead_behind "$branch")"
+    dirty="$(worktree_dirty "$wt")"
+    last="$(worktree_last_commit "$wt")"
+    printf '%s | %s | %s | %s | %s\n' "$slug" "$branch" "$ab" "$dirty" "$last"
+  done
+  exit 0
+fi
+
+# ---------- full table ----------
+
+echo "${C_BOLD}═══ claude-lanes board ═══${C_RESET}  ${C_DIM}$(date '+%Y-%m-%d %H:%M')${C_RESET}"
+echo
+
+printf "${C_BOLD}%-20s %-10s %-30s %-8s %-6s %-12s %s${C_RESET}\n" \
+  "SLUG" "LANE" "BRANCH" "STATUS" "DIRTY" "↑/↓main" "LAST"
+
+for f in "${PLAN_FILES[@]+"${PLAN_FILES[@]}"}"; do
+  status="$(read_fm_field "$f" status)"
+  case "$status" in
+    active|paused) ;;
+    *) continue ;;
+  esac
+  slug="$(read_fm_field "$f" slug)"
+  lane="$(read_fm_field "$f" lane)"
+  branch="$(read_fm_field "$f" branch)"
+  wt="$(read_fm_field "$f" worktree)"; wt="${wt/#\~/$HOME}"
+  ab="$(git_ahead_behind "$branch")"
+  dirty="$(worktree_dirty "$wt")"
+  last="$(worktree_last_commit "$wt")"
+
+  if [[ "$status" == "active" ]]; then
+    status_col="${C_GREEN}active${C_RESET}"
+  else
+    status_col="${C_YELLOW}paused${C_RESET}"
+  fi
+
+  printf "%-20s %-10s %-30s %-17s %-6s %-12s %s\n" \
+    "$slug" "$lane" "$branch" "$status_col" "$dirty" "$ab" "$last"
+done
+
+echo
+echo "${C_DIM}Run 'board --terse' for hook-friendly one-line-per-active-lane output.${C_RESET}"
